@@ -223,14 +223,20 @@
     }
 
     async showAnswer(text, imageRequest = null) {
-      const popup = this.createPopup("Loading...");
+      this.createPopup("Loading...");
+
+      const onChunk = (partialText) => {
+        if (this.answerPopup) {
+          this.answerPopup.innerText = partialText;
+        }
+      };
 
       try {
         let answer;
         if (imageRequest && imageRequest.image) {
-          answer = await this.getAnswer(null, imageRequest);
+          answer = await this.getAnswer(null, imageRequest, onChunk);
         } else {
-          answer = await this.getAnswer(text);
+          answer = await this.getAnswer(text, null, onChunk);
         }
 
         if (this.answerPopup) {
@@ -238,8 +244,39 @@
         }
       } catch (err) {
         if (this.answerPopup) {
-          this.answerPopup.innerText = "Error: " + err.message;
+          this.showError(err.message, () => this.showAnswer(text, imageRequest));
         }
+      }
+    }
+
+    showError(message, onRetry = null) {
+      if (!this.answerPopup) return;
+      this.answerPopup.innerText = '';
+
+      const msgEl = document.createElement('div');
+      msgEl.textContent = message;
+      this.answerPopup.appendChild(msgEl);
+
+      if (onRetry) {
+        const retryBtn = document.createElement('button');
+        retryBtn.textContent = 'Retry';
+        Object.assign(retryBtn.style, {
+          marginTop: '8px',
+          padding: '4px 10px',
+          fontSize: '12px',
+          borderRadius: '4px',
+          border: '1px solid currentColor',
+          background: 'transparent',
+          color: 'inherit',
+          cursor: 'pointer'
+        });
+        retryBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.answerPopup.remove();
+          this.answerPopup = null;
+          onRetry();
+        });
+        this.answerPopup.appendChild(retryBtn);
       }
     }
 
@@ -266,7 +303,7 @@
       }
     }
 
-    async getAnswer(query, imageInfo = null) {
+    async getAnswer(query, imageInfo = null, onChunk = null) {
       if (query && !imageInfo) {
         try {
           const localAnswers = await this.loadLocalAnswers();
@@ -281,7 +318,7 @@
         }
       }
 
-      return this.fetchGeminiAnswer(query, imageInfo);
+      return this.fetchGeminiAnswer(query, imageInfo, onChunk);
     }
 
     async loadLocalAnswers() {
@@ -290,7 +327,7 @@
       return res.json();
     }
 
-    async fetchGeminiAnswer(query, imageInfo) {
+    async fetchGeminiAnswer(query, imageInfo, onChunk = null) {
       if (!this.config.geminiApiKey) {
         return "Please configure API Key in extension settings.";
       }
@@ -328,23 +365,121 @@
         };
       }
 
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${this.config.geminiApiKey}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [contentsObj]
-          })
+      const requestBody = JSON.stringify({
+        contents: [contentsObj]
+      });
+
+      const sendRequest = async (targetModel) => {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:streamGenerateContent?alt=sse&key=${this.config.geminiApiKey}`;
+        const maxRetries = 2;
+
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+          let res;
+          try {
+            res = await fetch(url, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: requestBody
+            });
+          } catch (_) {
+            if (attempt === maxRetries) {
+              throw new Error("Network error: Could not reach Gemini API. Check your internet connection.");
+            }
+            await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+            continue;
+          }
+
+          if (res.ok || ![429, 500, 503].includes(res.status) || attempt === maxRetries) {
+            return res;
+          }
+
+          await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
         }
-      );
+      };
 
-      if (!response.ok) throw new Error(`API Error: ${response.status}`);
+      let activeModel = modelName;
+      let response = await sendRequest(activeModel);
 
-      const data = await response.json();
-      const result = data?.candidates?.[0]?.content?.parts?.[0]?.text || "No answer found";
+      // If preview model is overloaded (503), fall back to gemini-2.5-flash
+      if (response.status === 503 && activeModel !== "gemini-2.5-flash") {
+        activeModel = "gemini-2.5-flash";
+        response = await sendRequest(activeModel);
+      }
 
-      return this.config.checkMark ? `Gemini: ${result}` : result;
+      if (!response.ok) {
+        let apiMessage = "";
+        try {
+          const errData = await response.json();
+          apiMessage = errData?.error?.message || "";
+        } catch (_) {}
+
+        const statusHints = {
+          400: "Bad request — check your prompt or image.",
+          401: "Invalid API key — check your key in extension settings.",
+          403: "API key lacks permission or is invalid — check extension settings.",
+          404: `Model "${modelName}" not found — try switching models in settings.`,
+          429: "Rate limit or quota exceeded — wait a moment and retry.",
+          500: "Gemini server error — please try again.",
+          503: "Gemini service temporarily unavailable — please try again."
+        };
+
+        const hint = statusHints[response.status] || `API Error (${response.status})`;
+        throw new Error(apiMessage ? `${hint} (${apiMessage})` : hint);
+      }
+
+      if (!response.body) {
+        throw new Error("Empty response stream from Gemini API.");
+      }
+
+      const prefix = this.config.checkMark ? "Gemini: " : "";
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let fullText = "";
+      let blockReason = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const jsonStr = trimmed.slice(5).trim();
+          if (!jsonStr || jsonStr === "[DONE]") continue;
+
+          try {
+            const data = JSON.parse(jsonStr);
+            if (data?.promptFeedback?.blockReason) {
+              blockReason = data.promptFeedback.blockReason;
+            }
+            const chunk = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (chunk) {
+              fullText += chunk;
+              if (onChunk) {
+                onChunk(prefix + fullText);
+              }
+            } else if (!fullText && data?.candidates?.[0]?.finishReason && data.candidates[0].finishReason !== "STOP") {
+              blockReason = data.candidates[0].finishReason;
+            }
+          } catch (e) {
+            // Ignore malformed SSE chunks
+          }
+        }
+      }
+
+      if (!fullText) {
+        if (blockReason) {
+          throw new Error(`Response blocked (${blockReason}).`);
+        }
+        return "No answer found";
+      }
+
+      return prefix + fullText;
     }
   }
 
